@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#14213d">
+<title>جداساز آهنگ</title>
+<style>
+:root{--bg:#eef1f6;--ink:#14213d;--card:#fff;--mute:#5d6785;--hot:#c2185b;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#14213d;--ink:#eef1f6;--card:#1e2d50;--mute:#aab4d0;--hot:#ff6fa3;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.7 Vazirmatn,Tahoma,sans-serif;padding:calc(16px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom))}
+main{max-width:720px;margin:auto}
+h1{font-size:1.5rem;margin:0 0 12px}
+button,.pick{font:inherit;border:0;border-radius:10px;padding:10px 16px;background:var(--hot);color:var(--bg);cursor:pointer;display:inline-block}
+button:disabled{opacity:.4}
+input[type=file]{position:absolute;opacity:0;width:1px}
+.pick:focus-within,button:focus-visible{outline:3px solid var(--ink)}
+progress,input[type=range]{width:100%;accent-color:var(--hot)}
+#status{color:var(--mute)}
+.row{display:grid;grid-template-columns:5.5em 1fr 3em;gap:10px;align-items:center;background:var(--card);border-radius:10px;padding:10px 12px;margin:8px 0}
+.row.voice{border:2px solid var(--hot)}
+.bar{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>جداساز آهنگ</h1>
+<label class="pick">انتخاب آهنگ<input type="file" id="file" accept="audio/*"></label>
+<p id="status">یک آهنگ انتخاب کن. بار اول مدل (حدود ۲۸۵ مگابایت) دانلود می‌شود؛ با Wi‑Fi بهتر است.</p>
+<progress id="prog" max="1" value="0" hidden></progress>
+<section id="mixer" hidden>
+<input type="range" id="seek" min="0" step="0.1" value="0" aria-label="جای پخش" dir="ltr">
+<div class="bar">
+<button id="play">پخش</button>
+<button id="karaoke">حذف صدای خواننده</button>
+<button id="save">ذخیره‌ی میکس (WAV)</button>
+</div>
+<div id="tracks"></div>
+</section>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.webgpu.min.js"></script>
+<script>
+const MODEL='https://huggingface.co/kramp/htdemucs-6s-webgpu-onnx/resolve/main/htdemucs_6s.onnx';
+const SR=44100,SEG=343980,STEP=Math.floor(SEG*.75);
+const NAMES=['درام','بیس','بقیه','خواننده','گیتار','پیانو'];
+const $=id=>document.getElementById(id);
+let ctx,session,stems=[],gains=[],sources=[],offset=0,startAt=0,playing=false,busy=false;
+const say=t=>$('status').textContent=t;
+
+async function getModel(){
+  let cache;
+  try{cache=await caches.open('stem-model-v1');const hit=await cache.match(MODEL);if(hit)return new Uint8Array(await hit.arrayBuffer());}catch(e){}
+  const res=await fetch(MODEL);
+  if(!res.ok)throw new Error('دانلود مدل نشد ('+res.status+')');
+  const total=+res.headers.get('content-length')||285e6,reader=res.body.getReader(),parts=[];
+  let got=0;
+  for(;;){
+    const {done,value}=await reader.read();
+    if(done)break;
+    parts.push(value);got+=value.length;
+    $('prog').value=got/total;say('دانلود مدل: '+Math.round(got/1e6)+' مگابایت');
+  }
+  const blob=new Blob(parts);
+  try{await cache.put(MODEL,new Response(blob));}catch(e){}
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+async function loadSession(){
+  if(session)return;
+  ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+  const data=await getModel();
+  say('آماده کردن مدل…');
+  const gpu=navigator.gpu&&await navigator.gpu.requestAdapter();
+  session=await ort.InferenceSession.create(data,{executionProviders:gpu?['webgpu']:['wasm']});
+}
+
+async function separate(audio){
+  const n=audio.length,L=audio.getChannelData(0),R=audio.getChannelData(Math.min(1,audio.numberOfChannels-1));
+  const out=NAMES.map(()=>ctx.createBuffer(2,n,SR));
+  const data=out.map(b=>[b.getChannelData(0),b.getChannelData(1)]);
+  const weight=new Float32Array(n);
+  const count=Math.max(1,Math.ceil((n-SEG)/STEP)+1);
+  for(let c=0;c<count;c++){
+    say('جداسازی: تکه‌ی '+(c+1)+' از '+count);$('prog').value=c/count;
+    const at=c*STEP,len=Math.min(SEG,n-at),input=new Float32Array(2*SEG);
+    input.set(L.subarray(at,at+len),0);input.set(R.subarray(at,at+len),SEG);
+    const res=await session.run({mix:new ort.Tensor('float32',input,[1,2,SEG])});
+    const y=res.stems.data;
+    for(let i=0;i<len;i++){
+      const w=Math.min(i+1,SEG-i)/(SEG/2);
+      weight[at+i]+=w;
+      for(let s=0;s<6;s++){
+        data[s][0][at+i]+=w*y[s*2*SEG+i];
+        data[s][1][at+i]+=w*y[(s*2+1)*SEG+i];
+      }
+    }
+  }
+  for(const pair of data)for(const ch of pair)for(let i=0;i<n;i++)ch[i]/=weight[i];
+  return out;
+}
+
+function stop(){sources.forEach(s=>{try{s.stop()}catch(e){}});sources=[];playing=false;$('play').textContent='پخش';}
+function now(){return playing?offset+ctx.currentTime-startAt:offset;}
+function play(){
+  ctx.resume();
+  const t=ctx.currentTime+.05;
+  if(offset>=stems[0].duration)offset=0;
+  sources=stems.map((b,i)=>{const s=ctx.createBufferSource();s.buffer=b;s.connect(gains[i]);s.start(t,offset);return s;});
+  startAt=t;playing=true;$('play').textContent='توقف';
+}
+
+function buildMixer(){
+  gains=[];$('tracks').innerHTML='';
+  [3,0,1,4,5,2].forEach(i=>{
+    const g=ctx.createGain();g.connect(ctx.destination);gains[i]=g;
+    const row=document.createElement('label');row.className='row'+(i===3?' voice':'');
+    row.innerHTML='<span>'+NAMES[i]+'</span><input type="range" min="0" max="1.5" step="0.01" value="1" id="v'+i+'"><output>100%</output>';
+    row.querySelector('input').oninput=e=>{g.gain.value=+e.target.value;row.querySelector('output').textContent=Math.round(e.target.value*100)+'%';};
+    $('tracks').append(row);
+  });
+  $('seek').max=stems[0].duration;offset=0;$('seek').value=0;$('mixer').hidden=false;
+}
+
+$('file').onchange=async e=>{
+  const f=e.target.files[0];
+  if(!f||busy)return;
+  busy=true;e.target.disabled=true;stop();stems=[];$('mixer').hidden=true;$('prog').hidden=false;
+  let lock;
+  try{
+    ctx=ctx||new AudioContext({sampleRate:SR});
+    try{lock=await navigator.wakeLock.request('screen');}catch(x){}
+    say('خواندن آهنگ…');
+    const audio=await ctx.decodeAudioData(await f.arrayBuffer());
+    if(audio.duration>420)throw new Error('آهنگ باید کمتر از ۷ دقیقه باشد');
+    await loadSession();
+    stems=await separate(audio);
+    buildMixer();say('آماده است: '+f.name);
+  }catch(err){say('خطا: '+err.message);}
+  finally{busy=false;e.target.disabled=false;e.target.value='';$('prog').hidden=true;if(lock)lock.release();}
+};
+$('play').onclick=()=>{if(playing){offset=now();stop();}else play();};
+$('seek').oninput=e=>{const was=playing;stop();offset=+e.target.value;if(was)play();};
+$('karaoke').onclick=()=>{const v=$('v3');v.value=+v.value?0:1;v.oninput({target:v});$('karaoke').textContent=+v.value?'حذف صدای خواننده':'برگرداندن صدای خواننده';};
+setInterval(()=>{
+  if(!playing)return;
+  if(now()>=stems[0].duration){stop();offset=0;}
+  $('seek').value=now();
+},250);
+
+$('save').onclick=()=>{
+  const n=stems[0].length,v=new DataView(new ArrayBuffer(44+n*4));
+  const str=(o,s)=>[...s].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));
+  str(0,'RIFF');v.setUint32(4,36+n*4,true);str(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,2,true);
+  v.setUint32(24,SR,true);v.setUint32(28,SR*4,true);v.setUint16(32,4,true);v.setUint16(34,16,true);str(36,'data');v.setUint32(40,n*4,true);
+  for(let c=0;c<2;c++){
+    const ch=stems.map(b=>b.getChannelData(c));
+    for(let i=0;i<n;i++){
+      let x=0;for(let s=0;s<6;s++)x+=ch[s][i]*gains[s].gain.value;
+      v.setInt16(44+i*4+c*2,Math.max(-1,Math.min(1,x))*32767,true);
+    }
+  }
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([v],{type:'audio/wav'}));a.download='mix.wav';a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+};
+</script>
+</body>
+</html>
