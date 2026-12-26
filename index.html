@@ -40,7 +40,6 @@ progress,input[type=range]{width:100%;accent-color:var(--hot)}
 <div id="tracks"></div>
 </section>
 </main>
-<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.webgpu.min.js"></script>
 <script>
 const MODEL='https://huggingface.co/kramp/htdemucs-6s-webgpu-onnx/resolve/main/htdemucs_6s.onnx';
 const SR=44100,SEG=343980,STEP=Math.floor(SEG*.75);
@@ -67,13 +66,40 @@ async function getModel(){
   return new Uint8Array(await blob.arrayBuffer());
 }
 
+const ORT='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
+const WORKER=`importScripts('${ORT}ort.webgpu.min.js');
+ort.env.wasm.wasmPaths='${ORT}';
+let session;
+onmessage=async({data:m})=>{try{
+  if(m.model){
+    if(m.gpu&&!(navigator.gpu&&await navigator.gpu.requestAdapter()))throw new Error('GPU در دسترس نیست');
+    session=await ort.InferenceSession.create(m.model,{executionProviders:[m.gpu?'webgpu':'wasm']});
+    postMessage({ok:true});
+  }else{
+    const res=await session.run({mix:new ort.Tensor('float32',m.input,[1,2,${SEG}])});
+    const y=new Float32Array(await res.stems.getData());
+    postMessage({y},[y.buffer]);
+  }
+}catch(e){postMessage({error:String(e.message||e)})}};`;
+let useGpu=true;
+
+function ask(msg,transfer,label,limit){
+  return new Promise((ok,fail)=>{
+    let sec=0;
+    say(label);
+    const timer=setInterval(()=>{sec++;say(label+' ('+sec+' ثانیه)');if(sec>=limit)done(fail,new Error('خیلی طول کشید'));},1000);
+    const done=(f,v)=>{clearInterval(timer);f(v);};
+    session.onmessage=e=>e.data.error?done(fail,new Error(e.data.error)):done(ok,e.data);
+    session.onerror=e=>done(fail,new Error(e.message||'پردازش متوقف شد'));
+    session.postMessage(msg,transfer);
+  });
+}
+function closeSession(){if(session)session.terminate();session=null;}
 async function loadSession(){
   if(session)return;
-  ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
-  const data=await getModel();
-  say('آماده کردن مدل…');
-  const gpu=navigator.gpu&&await navigator.gpu.requestAdapter();
-  session=await ort.InferenceSession.create(data,{executionProviders:gpu?['webgpu']:['wasm']});
+  const model=await getModel();
+  session=new Worker(URL.createObjectURL(new Blob([WORKER],{type:'text/javascript'})));
+  await ask({model,gpu:useGpu},[model.buffer],'آماده کردن مدل با '+(useGpu?'GPU':'CPU'),180);
 }
 
 async function separate(audio){
@@ -83,11 +109,10 @@ async function separate(audio){
   const weight=new Float32Array(n);
   const count=Math.max(1,Math.ceil((n-SEG)/STEP)+1);
   for(let c=0;c<count;c++){
-    say('جداسازی: تکه‌ی '+(c+1)+' از '+count);$('prog').value=c/count;
+    $('prog').value=c/count;
     const at=c*STEP,len=Math.min(SEG,n-at),input=new Float32Array(2*SEG);
     input.set(L.subarray(at,at+len),0);input.set(R.subarray(at,at+len),SEG);
-    const res=await session.run({mix:new ort.Tensor('float32',input,[1,2,SEG])});
-    const y=res.stems.data;
+    const {y}=await ask({input},[input.buffer],'جداسازی با '+(useGpu?'GPU':'CPU')+': تکه‌ی '+(c+1)+' از '+count,useGpu?90:600);
     for(let i=0;i<len;i++){
       const w=Math.min(i+1,SEG-i)/(SEG/2);
       weight[at+i]+=w;
@@ -134,10 +159,15 @@ $('file').onchange=async e=>{
     say('خواندن آهنگ…');
     const audio=await ctx.decodeAudioData(await f.arrayBuffer());
     if(audio.duration>420)throw new Error('آهنگ باید کمتر از ۷ دقیقه باشد');
-    await loadSession();
-    stems=await separate(audio);
+    try{await loadSession();stems=await separate(audio);}
+    catch(x){
+      closeSession();
+      if(!useGpu)throw x;
+      useGpu=false;say('GPU جواب نداد، با CPU ادامه می‌دهم…');
+      await loadSession();stems=await separate(audio);
+    }
     buildMixer();say('آماده است: '+f.name);
-  }catch(err){say('خطا: '+err.message);}
+  }catch(err){closeSession();say('خطا: '+err.message);}
   finally{busy=false;e.target.disabled=false;e.target.value='';$('prog').hidden=true;if(lock)lock.release();}
 };
 $('play').onclick=()=>{if(playing){offset=now();stop();}else play();};
